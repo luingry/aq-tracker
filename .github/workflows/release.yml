@@ -27,8 +27,7 @@ jobs:
         shell: pwsh
         run: ./scripts/build-installer.ps1
 
-      # The SwissTechKnife module package ships as an asset of the same release, so the newest
-      # release always carries it and the cleanup below never deletes the current package.
+      # The SwissTechKnife module package ships as an asset of the same release.
       - name: Build SwissTechKnife module package
         shell: pwsh
         run: |
@@ -99,11 +98,10 @@ jobs:
           path: ${{ steps.release_metadata.outputs.module_path }}
           if-no-files-found: error
 
-      - name: Publish GitHub release and remove older releases
+      - name: Publish GitHub release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          CURRENT_TAG: ${{ steps.release_metadata.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = '${{ steps.release_metadata.outputs.tag }}'
@@ -138,7 +136,6 @@ jobs:
               [Parameter(Mandatory = $true)][string] $Action,
               [Parameter(Mandatory = $true)][scriptblock] $Command,
               [switch] $AllowNotFound,
-              [switch] $ReturnTransientFailure,
               [scriptblock] $ConfirmSucceededAfterTransientFailure
             )
 
@@ -169,10 +166,6 @@ jobs:
                 continue
               }
 
-              if ($isTransient -and $ReturnTransientFailure) {
-                return [pscustomobject]@{ Succeeded = $false; NotFound = $false; Output = $output }
-              }
-
               $statusDescription = if ($null -eq $status) { 'without an HTTP status' } else { "with HTTP $status" }
               $exception = [System.InvalidOperationException]::new("$Action failed $statusDescription after $attempt attempt(s): $output")
               $exception.Data['IsTransient'] = $isTransient
@@ -200,22 +193,6 @@ jobs:
             }
           }
 
-          function Remove-OlderReleaseAndTag($release) {
-            $releaseDeletion = Invoke-GhWithRetry -Action "Delete old release $($release.tag_name)" -AllowNotFound -ReturnTransientFailure -Command {
-              gh api --method DELETE "repos/$env:GITHUB_REPOSITORY/releases/$($release.id)"
-            }
-
-            # Try the tag even when the release deletion timed out: the server may have
-            # applied the deletion before returning its transient failure response.
-            $tagDeletion = Invoke-GhWithRetry -Action "Delete old tag $($release.tag_name)" -AllowNotFound -ReturnTransientFailure -Command {
-              gh api --method DELETE "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$($release.tag_name)"
-            }
-
-            if (-not $releaseDeletion.Succeeded -or -not $tagDeletion.Succeeded) {
-              Write-Warning "The current release was published, but cleanup of old release/tag $($release.tag_name) could not complete because GitHub remained temporarily unavailable. Cleanup will be retried by the next release workflow run."
-            }
-          }
-
           $release = Get-Release $tag
           if ($release.NotFound) {
             $created = Invoke-GhWithRetry -Action "Create release $tag" `
@@ -239,19 +216,12 @@ jobs:
           }
           if (-not $uploaded.Succeeded) { throw "Failed to upload the setup assets for $tag." }
 
-          $endpoint = "repos/$env:GITHUB_REPOSITORY/releases?per_page=100"
-          $releaseList = Invoke-GhWithRetry -Action 'List releases for cleanup' -ReturnTransientFailure -Command {
-            gh api --paginate --slurp $endpoint
-          }
-          if (-not $releaseList.Succeeded) {
-            Write-Warning 'The current release was published, but cleanup of older releases could not complete because GitHub remained temporarily unavailable. Cleanup will be retried by the next release workflow run.'
-            return
-          }
-
-          $releasePages = $releaseList.Output | ConvertFrom-Json
-          $releases = @($releasePages | ForEach-Object { $_ })
-          $olderReleases = @($releases | Where-Object { $_.tag_name -ne $env:CURRENT_TAG })
-
-          foreach ($release in $olderReleases) {
-            Remove-OlderReleaseAndTag $release
-          }
+  # Only the 3 most recent releases stay on GitHub: rule and script in the SwissTechKnife repository
+  # (docs/MODULES.md, "Releases kept").
+  prune:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: luingry/SwissTechKnife/.github/actions/prune-releases@main
