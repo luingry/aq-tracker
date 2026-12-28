@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -47,6 +48,14 @@ public sealed class ClaudeUsageClient : IDisposable
     private readonly Func<DateTimeOffset> _clock;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private ClaudeTokens? _tokens;
+    // Tokens newer than the file on disk: a refresh rotates the refresh token, so the copy in memory is the only valid one until saved.
+    private bool _unsavedTokens, _saveFailureLogged;
+    private int _disposed;
+    private static readonly int[] SaveRetryDelaysMs = [100, 300];
+    /// <summary>How long a token request already sent may still finish after shutdown starts.</summary>
+    public static readonly TimeSpan ShutdownGrace = TimeSpan.FromMilliseconds(2500);
+    /// <summary>Upper bound of <see cref="Dispose"/>; the SwissTechKnife module ends the process 4 s after asking it to exit.</summary>
+    private static readonly TimeSpan ShutdownBudget = TimeSpan.FromSeconds(3);
     private const int UnreadableLoadsBeforeReconnect = 3, NetworkFailuresBeforeNewConnection = 2;
     /// <summary>Fastest cadence of the usage poll (and the app's timer tick).</summary>
     public static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(20);
@@ -106,8 +115,7 @@ public sealed class ClaudeUsageClient : IDisposable
             var tokens = await RequestTokensAsync(new { grant_type = "authorization_code", code, redirect_uri = attempt.RedirectUri,
                 client_id = ClaudeOAuthConstants.ClientId, code_verifier = attempt.Verifier, state = attempt.State }, null, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            _store.Save(tokens);
-            _tokens = tokens;
+            await AdoptTokensAsync(tokens).ConfigureAwait(false);
             State = ClaudeConnectionState.Connected;
             _nextAttempt = default; _failures = 0; _unreadableLoads = 0; _credentialsUnreadable = false;
             _rejected = false; _lastRejection = null;
@@ -121,7 +129,7 @@ public sealed class ClaudeUsageClient : IDisposable
         try
         {
             _store.Delete();
-            _tokens = null; Snapshot = null; _stale = true;
+            _tokens = null; _unsavedTokens = false; Snapshot = null; _stale = true;
             _unreadableLoads = 0; _credentialsUnreadable = false; _rejected = false; _lastRejection = null;
             State = ClaudeConnectionState.Disconnected;
             if (File.Exists(_snapshotPath)) File.Delete(_snapshotPath);
@@ -135,12 +143,13 @@ public sealed class ClaudeUsageClient : IDisposable
         if (!await _gate.WaitAsync(0, cancellationToken).ConfigureAwait(false)) { ReportIfStuck(); return; }
         // Hard deadline for the whole refresh (token rotation, usage read and body), so a request that never
         // completes cannot hold the gate and silently freeze every later poll.
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(_refreshDeadline);
-        var token = deadline.Token;
+        using var deadline = new CancellationTokenSource(_refreshDeadline);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+        var token = linked.Token;
         _inFlightSince = _clock(); _stuckReported = false;
         try
         {
+            if (_unsavedTokens) await Task.Run(() => TrySaveTokens()).ConfigureAwait(false);
             if (_clock() + TickSlack < _nextAttempt) return;
             // A sharing/DPAPI failure during sign-in must not permanently disconnect
             // a client whose credentials are still safely persisted on disk. Rejected credentials are kept and
@@ -166,7 +175,7 @@ public sealed class ClaudeUsageClient : IDisposable
             var refreshed = false;
             if (_tokens.ExpiresAt - _clock() < TimeSpan.FromMinutes(5))
             {
-                if (!await RefreshTokenAsync(token).ConfigureAwait(false)) return;
+                if (!await RefreshTokenAsync(cancellationToken, deadline.Token).ConfigureAwait(false)) return;
                 refreshed = true;
             }
             using var first = await ReadUsageAsync(token).ConfigureAwait(false);
@@ -174,7 +183,7 @@ public sealed class ClaudeUsageClient : IDisposable
             { RequireReconnect("usage HTTP " + (int)first.StatusCode + " after token refresh"); return; }
             if (first.StatusCode == HttpStatusCode.Unauthorized)
             {
-                if (!await RefreshTokenAsync(token).ConfigureAwait(false)) return;
+                if (!await RefreshTokenAsync(cancellationToken, deadline.Token).ConfigureAwait(false)) return;
                 using var retry = await ReadUsageAsync(token).ConfigureAwait(false);
                 if (retry.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.BadRequest)
                 { RequireReconnect("usage HTTP " + (int)retry.StatusCode + " after token refresh"); return; }
@@ -191,16 +200,53 @@ public sealed class ClaudeUsageClient : IDisposable
         finally { _inFlightSince = default; _gate.Release(); }
     }
 
-    private async Task<bool> RefreshTokenAsync(CancellationToken cancellationToken)
+    private async Task<bool> RefreshTokenAsync(CancellationToken shutdown, CancellationToken deadline)
     {
+        shutdown.ThrowIfCancellationRequested();
+        // Once sent, the server may already have rotated the token: shutdown only shortens the wait for the answer.
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(deadline);
+        using var grace = shutdown.Register(() => request.CancelAfter(ShutdownGrace));
         try
         {
             var tokens = await RequestTokensAsync(new { grant_type = "refresh_token", refresh_token = _tokens!.RefreshToken,
-                client_id = ClaudeOAuthConstants.ClientId }, _tokens.RefreshToken, cancellationToken).ConfigureAwait(false);
-            // Persist rotation before publishing the new access token to concurrent callers.
-            _store.Save(tokens); _tokens = tokens; return true;
+                client_id = ClaudeOAuthConstants.ClientId }, _tokens.RefreshToken, request.Token).ConfigureAwait(false);
+            await AdoptTokensAsync(tokens).ConfigureAwait(false);
+            return true;
         }
         catch (ClaudeAuthenticationException error) { RequireReconnect(error.Reason); return false; }
+    }
+
+    /// <summary>
+    /// Keeps issued tokens in memory before touching the disk (the gate hides them from other callers meanwhile), then
+    /// saves them. A save that keeps failing is tried again on every poll and at shutdown, always before the app releases
+    /// the per-user mutex, so another tracker does not start from the replaced token.
+    /// </summary>
+    private async Task AdoptTokensAsync(ClaudeTokens tokens)
+    {
+        _tokens = tokens; _unsavedTokens = true;
+        foreach (var delay in SaveRetryDelaysMs)
+        {
+            if (TrySaveTokens(quiet: true)) return;
+            await Task.Delay(delay).ConfigureAwait(false);
+        }
+        TrySaveTokens();
+    }
+
+    private bool TrySaveTokens(bool quiet = false)
+    {
+        try
+        {
+            _store.Save(_tokens!);
+            _unsavedTokens = false; _saveFailureLogged = false;
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or CryptographicException)
+        {
+            if (quiet || _saveFailureLogged) return false;
+            _saveFailureLogged = true;
+            SanitizedLogger.Write("Claude tokens could not be saved yet: " + error.GetType().Name + " (0x" + error.HResult.ToString("X8") + "); kept in memory.");
+            return false;
+        }
     }
 
     private async Task<ClaudeTokens> RequestTokensAsync(object payload, string? previousRefresh, CancellationToken cancellationToken)
@@ -225,6 +271,7 @@ public sealed class ClaudeUsageClient : IDisposable
 
     private async Task<HttpResponseMessage> ReadUsageAsync(CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         using var request = new HttpRequestMessage(HttpMethod.Get, ClaudeOAuthConstants.UsageUrl);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _tokens!.AccessToken);
         request.Headers.Add("anthropic-beta", "oauth-2025-04-20");
@@ -364,13 +411,15 @@ public sealed class ClaudeUsageClient : IDisposable
     /// <summary>
     /// The credentials stay on disk: deleting them here turned one rejection into a permanent sign-out. They are retried
     /// every <see cref="RejectedRetryInterval"/>, and a refresh token rotated on disk by the other mode (standalone and
-    /// hosted share the file) is adopted instead of reporting a reconnect.
+    /// hosted share the file) is adopted instead of reporting a reconnect. While the tokens in memory are not saved yet
+    /// the file is the older copy, so they stay in memory and it is not read.
     /// </summary>
     private void RequireReconnect(string reason)
     {
         var rejectedRefresh = _tokens?.RefreshToken;
-        _tokens = null; _stale = true; _successStreak = 0;
-        var stored = _store.Load();
+        _stale = true; _successStreak = 0;
+        if (!_unsavedTokens) _tokens = null;
+        var stored = _unsavedTokens ? null : _store.Load();
         if (stored is not null && stored.RefreshToken != rejectedRefresh)
         {
             _tokens = stored; _nextAttempt = default;
@@ -385,7 +434,19 @@ public sealed class ClaudeUsageClient : IDisposable
         SanitizedLogger.Write("Claude reconnect required: authentication rejected (" + reason + "); credentials kept, next retry " +
             _nextAttempt.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture) + ".");
     }
-    public void Dispose() { _http.Dispose(); }
+    /// <summary>
+    /// Waits for a token request in flight (cancel the refresh first; see <see cref="ShutdownGrace"/>) and saves tokens
+    /// that are not on disk yet. Blocks at most about 3 s, and not at all when there is nothing to finish.
+    /// </summary>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        // Kept once taken: no refresh starts after this point.
+        if (_gate.Wait(ShutdownBudget))
+            while (_unsavedTokens && !TrySaveTokens() && elapsed.Elapsed < ShutdownBudget) Thread.Sleep(200);
+        _http.Dispose();
+    }
     private sealed class TransientClaudeException(int status, TimeSpan? retryAfter) : Exception
     {
         public int Status { get; } = status;

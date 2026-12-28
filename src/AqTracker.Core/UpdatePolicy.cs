@@ -1,6 +1,6 @@
 namespace AqTracker.Core;
 
-public sealed record UpdateAvailability(bool IsAvailable, string? LatestVersion, string? DownloadUrl);
+public sealed record UpdateAvailability(bool IsAvailable, string? LatestVersion, string? DownloadUrl, string? Digest = null);
 
 /// <summary>Decides whether a GitHub release represents an installable update over the running version.</summary>
 public static class UpdateEvaluator
@@ -17,7 +17,7 @@ public static class UpdateEvaluator
 
         var asset = SelectInstallerAsset(release.Assets, latest);
         var isAvailable = asset is not null && latest.IsNewerThan(current);
-        return new(isAvailable, latest.ToString(), isAvailable ? asset!.DownloadUrl : null);
+        return new(isAvailable, latest.ToString(), isAvailable ? asset!.DownloadUrl : null, isAvailable ? asset!.Digest : null);
     }
 
     public static GithubReleaseAsset? SelectInstallerAsset(IReadOnlyList<GithubReleaseAsset> assets, SemanticVersion releaseVersion)

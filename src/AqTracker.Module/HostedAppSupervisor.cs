@@ -42,17 +42,27 @@ internal sealed class HostedAppSupervisor : IDisposable
     private readonly Queue<DateTime> _crashes = new();
     private Process? _process;
     private Timer? _retry;
+    private bool _launching;
+    /// <summary>Another launch was asked for while one was under way.</summary>
+    private bool _launchAgain;
+    /// <summary>What the user asked to see; also covers a click made while a launch is already under way.</summary>
+    private TrackerCommand? _requested;
     private bool _stopping;
     private bool _disposed;
     private HostedAppState _state = HostedAppState.Stopped;
 
-    public HostedAppSupervisor(string exePath, string dataDirectory, IModuleLog log)
+    /// <param name="mutexName">Only for tests; by default the tracker's per-user single-instance mutex.</param>
+    public HostedAppSupervisor(string exePath, string dataDirectory, IModuleLog log, string? mutexName = null)
     {
         _exePath = exePath;
         _dataDirectory = dataDirectory;
         _log = log;
-        using var identity = WindowsIdentity.GetCurrent();
-        _mutexName = @"Local\AqTracker.User." + identity.User!.Value;
+        if (mutexName is null)
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            mutexName = @"Local\AqTracker.User." + identity.User!.Value;
+        }
+        _mutexName = mutexName;
     }
 
     public event Action<HostedAppState>? StateChanged;
@@ -70,7 +80,7 @@ internal sealed class HostedAppSupervisor : IDisposable
             if (_disposed) return;
             _stopping = false;
         }
-        ThreadPool.QueueUserWorkItem(_ => Launch(TrackerCommand.Refresh, show: false));
+        ThreadPool.QueueUserWorkItem(_ => Guard(() => Launch(TrackerCommand.Refresh, show: false)));
     }
 
     /// <summary>
@@ -97,7 +107,7 @@ internal sealed class HostedAppSupervisor : IDisposable
         }
 
         lock (_gate) _crashes.Clear();
-        ThreadPool.QueueUserWorkItem(_ => Launch(command, show: command != TrackerCommand.Refresh));
+        ThreadPool.QueueUserWorkItem(_ => Guard(() => Launch(command, show: command != TrackerCommand.Refresh)));
     }
 
     /// <summary>Asks the app to save and exit; kills it after a short timeout. Blocks at most ~5 s.</summary>
@@ -112,12 +122,13 @@ internal sealed class HostedAppSupervisor : IDisposable
             process = _process;
         }
 
+        // Always signalled, even without a tracked process. While one is tracked the event stays open until it exits, so a
+        // process that has not opened it yet still finds it set.
+        using var exit = SignalExit();
         if (process is not null)
         {
             try
             {
-                using var exit = new EventWaitHandle(false, EventResetMode.ManualReset, _mutexName + ".Hosted.Exit");
-                exit.Set();
                 if (!process.WaitForExit(ExitTimeoutMs))
                 {
                     _log.Warn("AQ Tracker did not exit in time; terminating it.");
@@ -140,11 +151,67 @@ internal sealed class HostedAppSupervisor : IDisposable
         lock (_gate) _disposed = true;
     }
 
+    private EventWaitHandle? SignalExit()
+    {
+        try
+        {
+            var exit = new EventWaitHandle(false, EventResetMode.ManualReset, _mutexName + ".Hosted.Exit");
+            exit.Set();
+            return exit;
+        }
+        catch (Exception error) when (error is WaitHandleCannotBeOpenedException or UnauthorizedAccessException or IOException)
+        {
+            _log.Warn("Could not signal AQ Tracker to exit: " + error.GetType().Name);
+            return null;
+        }
+    }
+
+    /// <summary>One launch at a time: overlapping calls (start, retry timer, clicks) join the one under way.</summary>
     private void Launch(TrackerCommand command, bool show)
     {
         lock (_gate)
         {
             if (_disposed || _stopping || _process is not null) return;
+            if (show) _requested = command;
+            if (_launching)
+            {
+                _launchAgain = true;
+                return;
+            }
+            _launching = true;
+        }
+
+        while (true)
+        {
+            try
+            {
+                LaunchCore();
+            }
+            catch (Exception error)
+            {
+                Guard(() =>
+                {
+                    _log.Error("Could not start AQ Tracker.", error);
+                    SetState(HostedAppState.Failed);
+                });
+            }
+
+            lock (_gate)
+            {
+                var again = _launchAgain && !_stopping && !_disposed && _process is null;
+                _launchAgain = false;
+                if (again) continue;
+                _launching = false;
+                _requested = null;
+                return;
+            }
+        }
+    }
+
+    private void LaunchCore()
+    {
+        lock (_gate)
+        {
             _retry?.Dispose();
             _retry = null;
         }
@@ -152,7 +219,13 @@ internal sealed class HostedAppSupervisor : IDisposable
         // No hosted process is ours, so a held mutex means a standalone tracker: never poll Claude/Codex twice.
         if (IsStandaloneRunning())
         {
-            if (show)
+            TrackerCommand? requested;
+            lock (_gate)
+            {
+                requested = _requested;
+                _requested = null;
+            }
+            if (requested is { } command)
             {
                 AllowSetForegroundWindow(AsfwAny);
                 SignalNamedEvent(_mutexName + "." + command);
@@ -169,53 +242,69 @@ internal sealed class HostedAppSupervisor : IDisposable
         }
 
         SetState(HostedAppState.Starting);
-        try
+        using var current = Process.GetCurrentProcess();
+        var args = $"--hosted --parent {current.Id} --data \"{_dataDirectory.TrimEnd('\\')}\"";
+        var process = new Process
         {
-            using var current = Process.GetCurrentProcess();
-            var args = $"--hosted --parent {current.Id} --data \"{_dataDirectory.TrimEnd('\\')}\"";
-            if (show)
+            StartInfo = new ProcessStartInfo(_exePath) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(_exePath)! },
+            EnableRaisingEvents = true,
+        };
+        process.Exited += (sender, _) => Guard(() => OnExited((Process)sender!));
+        int pid;
+        lock (_gate)
+        {
+            if (_stopping || _disposed)
+            {
+                process.Dispose();
+                SetState(HostedAppState.Stopped);
+                return;
+            }
+            if (_requested is { } command)
             {
                 args += command == TrackerCommand.Settings ? " --open-settings" : " --show";
                 AllowSetForegroundWindow(AsfwAny);
             }
-            var process = new Process
+            process.StartInfo.Arguments = args;
+            try
             {
-                StartInfo = new ProcessStartInfo(_exePath, args)
-                {
-                    UseShellExecute = false,
-                    WorkingDirectory = Path.GetDirectoryName(_exePath)!,
-                },
-                EnableRaisingEvents = true,
-            };
-            process.Exited += OnExited;
-            lock (_gate)
-            {
-                if (_stopping || _disposed)
-                {
-                    process.Dispose();
-                    SetState(HostedAppState.Stopped);
-                    return;
-                }
                 process.Start();
-                _process = process;
             }
-            _log.Info($"AQ Tracker started (pid {process.Id}).");
-            SetState(HostedAppState.Running);
+            catch
+            {
+                process.Dispose();
+                throw;
+            }
+            _process = process;
+            pid = process.Id;
+        }
+        _log.Info($"AQ Tracker started (pid {pid}).");
+        lock (_gate)
+        {
+            // Already gone (or stopping): OnExited or Stop owns the state.
+            if (!ReferenceEquals(_process, process) || _stopping) return;
+        }
+        SetState(HostedAppState.Running);
+    }
+
+    /// <summary>Thread-pool, timer and process callbacks run in the host: nothing may escape them.</summary>
+    private void Guard(Action action)
+    {
+        try
+        {
+            action();
         }
         catch (Exception error)
         {
-            _log.Error("Could not start AQ Tracker.", error);
-            SetState(HostedAppState.Failed);
+            try { _log.Error("AQ Tracker supervision failed.", error); }
+            catch { }
         }
     }
 
-    private void OnExited(object? sender, EventArgs e)
+    private void OnExited(Process process)
     {
-        var process = (Process)sender!;
         int code;
         try { code = process.ExitCode; }
         catch (InvalidOperationException) { code = -1; }
-        process.Dispose();
 
         bool stopping;
         lock (_gate)
@@ -224,6 +313,7 @@ internal sealed class HostedAppSupervisor : IDisposable
                 _process = null;
             stopping = _stopping || _disposed;
         }
+        process.Dispose();
         if (stopping)
             return;
 
@@ -263,11 +353,11 @@ internal sealed class HostedAppSupervisor : IDisposable
         {
             if (_stopping || _disposed) return;
             _retry?.Dispose();
-            _retry = new Timer(_ =>
+            _retry = new Timer(_ => Guard(() =>
             {
                 if (!IsStandaloneRunning())
                     Launch(TrackerCommand.Refresh, show: false);
-            }, null, OutsidePollInterval, OutsidePollInterval);
+            }), null, OutsidePollInterval, OutsidePollInterval);
         }
     }
 
@@ -277,7 +367,7 @@ internal sealed class HostedAppSupervisor : IDisposable
         {
             if (_stopping || _disposed) return;
             _retry?.Dispose();
-            _retry = new Timer(_ => Launch(TrackerCommand.Refresh, show: false), null, delay, Timeout.InfiniteTimeSpan);
+            _retry = new Timer(_ => Guard(() => Launch(TrackerCommand.Refresh, show: false)), null, delay, Timeout.InfiniteTimeSpan);
         }
     }
 

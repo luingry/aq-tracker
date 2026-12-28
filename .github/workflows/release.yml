@@ -9,19 +9,23 @@ on:
       - CHANGELOG.md
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
+  build:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.release_metadata.outputs.version }}
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Build installer
         shell: pwsh
@@ -67,7 +71,7 @@ jobs:
             }
           }
 
-          $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $notesPath = 'artifacts/release-notes.md'
           $lines[$start..($end - 1)] | Set-Content -LiteralPath $notesPath -Encoding utf8
           $installerPath = Join-Path artifacts "AqTracker-Setup-$version.exe"
           if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
@@ -75,146 +79,54 @@ jobs:
           }
 
           "version=$version" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
-          "tag=v$version" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
-          "notes_path=$notesPath" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
-          "installer_path=$((Resolve-Path -LiteralPath $installerPath).Path)" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
           $modulePath = Join-Path artifacts "aq-tracker-$version.zip"
           if (-not (Test-Path -LiteralPath $modulePath -PathType Leaf)) {
             throw "Module packaging did not produce $modulePath."
           }
-          "module_path=$((Resolve-Path -LiteralPath $modulePath).Path)" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
 
-      - name: Upload setup artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: AqTracker-Setup-${{ steps.release_metadata.outputs.version }}
-          path: ${{ steps.release_metadata.outputs.installer_path }}
+          name: packages
+          path: |
+            artifacts/AqTracker-Setup-*.exe
+            artifacts/aq-tracker-*.zip
+            artifacts/release-notes.md
           if-no-files-found: error
 
-      - name: Upload module package artifact
-        uses: actions/upload-artifact@v4
+  # The only job that may write to the repository: it runs no build and no third-party tool.
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          name: aq-tracker-${{ steps.release_metadata.outputs.version }}
-          path: ${{ steps.release_metadata.outputs.module_path }}
-          if-no-files-found: error
-
-      - name: Publish GitHub release
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: packages
+          path: artifacts
+      - name: Publish release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = '${{ steps.release_metadata.outputs.tag }}'
-          $installer = '${{ steps.release_metadata.outputs.installer_path }}'
-          $modulePackage = '${{ steps.release_metadata.outputs.module_path }}'
-          $notes = '${{ steps.release_metadata.outputs.notes_path }}'
-          $title = 'Agent Quota Tracker ${{ steps.release_metadata.outputs.version }}'
-
-          function Get-GhHttpStatus([string] $output) {
-            $match = [regex]::Match($output, '(?im)\b(?:HTTP\s+|status\s+code:\s*)(\d{3})\b')
-            if ($match.Success) { return [int]$match.Groups[1].Value }
-            return $null
-          }
-
-          function Test-GhKnownNotFound([Nullable[int]] $status, [string] $output) {
-            if ($status -eq 404) { return $true }
-
-            # gh release view can emit this exact message without an HTTP status.
-            return $null -eq $status -and $output -match '(?im)^\s*release not found\s*$'
-          }
-
-          function Test-GhTransientFailure([Nullable[int]] $status, [string] $output) {
-            if ($status -eq 408 -or $status -eq 429 -or ($status -ge 500 -and $status -le 599)) {
-              return $true
-            }
-
-            return $output -match '(?im)(connection.*(reset|refused|timed out)|timeout|temporarily unavailable|TLS handshake|network is unreachable)'
-          }
-
-          function Invoke-GhWithRetry {
-            param(
-              [Parameter(Mandatory = $true)][string] $Action,
-              [Parameter(Mandatory = $true)][scriptblock] $Command,
-              [switch] $AllowNotFound,
-              [scriptblock] $ConfirmSucceededAfterTransientFailure
-            )
-
-            $maxAttempts = 4
-            for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-              $output = (& $Command 2>&1 | Out-String).Trim()
-              $exitCode = $LASTEXITCODE
-              if ($exitCode -eq 0) {
-                return [pscustomobject]@{ Succeeded = $true; NotFound = $false; Output = $output }
-              }
-
-              $status = Get-GhHttpStatus $output
-              if ($AllowNotFound -and (Test-GhKnownNotFound $status $output)) {
-                Write-Host "$Action was already absent."
-                return [pscustomobject]@{ Succeeded = $true; NotFound = $true; Output = $output }
-              }
-
-              $isTransient = Test-GhTransientFailure $status $output
-              if ($isTransient -and $null -ne $ConfirmSucceededAfterTransientFailure -and (& $ConfirmSucceededAfterTransientFailure)) {
-                Write-Host "$Action was confirmed successful after a transient failure."
-                return [pscustomobject]@{ Succeeded = $true; NotFound = $false; Output = $output }
-              }
-
-              if ($isTransient -and $attempt -lt $maxAttempts) {
-                $delaySeconds = [int][Math]::Pow(2, $attempt - 1)
-                Write-Warning "$Action failed transiently (attempt $attempt/$maxAttempts, HTTP $status). Retrying in $delaySeconds second(s)."
-                Start-Sleep -Seconds $delaySeconds
-                continue
-              }
-
-              $statusDescription = if ($null -eq $status) { 'without an HTTP status' } else { "with HTTP $status" }
-              $exception = [System.InvalidOperationException]::new("$Action failed $statusDescription after $attempt attempt(s): $output")
-              $exception.Data['IsTransient'] = $isTransient
-              throw $exception
-            }
-          }
-
-          function Get-Release([string] $releaseTag) {
-            return Invoke-GhWithRetry -Action "View release $releaseTag" -AllowNotFound -Command {
-              gh release view $releaseTag --json id
-            }
-          }
-
-          function Confirm-ReleaseExistsAfterTransientFailure([string] $releaseTag) {
-            try {
-              return -not (Get-Release $releaseTag).NotFound
-            }
-            catch {
-              if ($_.Exception.Data['IsTransient'] -eq $true) {
-                Write-Warning "Could not confirm whether release $releaseTag was created because GitHub remained temporarily unavailable. Continuing the create retry."
-                return $false
-              }
-
-              throw
-            }
-          }
-
-          $release = Get-Release $tag
-          if ($release.NotFound) {
-            $created = Invoke-GhWithRetry -Action "Create release $tag" `
-              -Command { gh release create $tag --title $title --notes-file $notes } `
-              -ConfirmSucceededAfterTransientFailure { Confirm-ReleaseExistsAfterTransientFailure $tag }
-            if (-not $created.Succeeded) { throw "Failed to create release $tag." }
-          }
-
-          $edited = Invoke-GhWithRetry -Action "Update release $tag" -Command {
-            gh release edit $tag --title $title --notes-file $notes
-          }
-          if (-not $edited.Succeeded) { throw "Failed to update release $tag." }
-
+          $version = '${{ needs.build.outputs.version }}'
+          $tag = "v$version"
           # Installs from before the Agent Quota Tracker rename (<= 0.22.x) only recognize the
           # CodexTracker-Setup-<version>.exe asset name, so the same setup is also published under it.
-          $legacyInstaller = Join-Path (Split-Path -Parent $installer) ("CodexTracker-Setup-" + $tag.TrimStart('v') + ".exe")
-          Copy-Item -LiteralPath $installer -Destination $legacyInstaller -Force
-
-          $uploaded = Invoke-GhWithRetry -Action "Upload setup assets for $tag" -Command {
-            gh release upload $tag $installer $legacyInstaller $modulePackage --clobber
+          Copy-Item "artifacts/AqTracker-Setup-$version.exe" "artifacts/CodexTracker-Setup-$version.exe" -ErrorAction Stop
+          for ($attempt = 1; $attempt -le 4; $attempt++) {
+            # A published version is immutable: fixes ship as a new version.
+            gh release view $tag --json tagName *> $null
+            if ($LASTEXITCODE -eq 0) { Write-Host "$tag is published."; exit 0 }
+            gh release create $tag "artifacts/AqTracker-Setup-$version.exe" "artifacts/CodexTracker-Setup-$version.exe" "artifacts/aq-tracker-$version.zip" `
+              --target $env:GITHUB_SHA --title "Agent Quota Tracker $version" --notes-file artifacts/release-notes.md --latest
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Start-Sleep -Seconds (5 * $attempt)
           }
-          if (-not $uploaded.Succeeded) { throw "Failed to upload the setup assets for $tag." }
+          throw "Could not publish $tag."
 
   # Only the 3 most recent releases stay on GitHub: rule and script in the SwissTechKnife repository
   # (docs/MODULES.md, "Releases kept").

@@ -1,6 +1,6 @@
 {
   "id": "aq-tracker",
-  "version": "0.32.2",
+  "version": "0.32.3",
   "entryAssembly": "AqTracker.Module.dll",
   "entryType": "AqTracker.Module.AqTrackerModule",
   "sdkVersion": 1,
@@ -8,6 +8,17 @@
   "loadMode": "memory",
   "window": true,
   "releaseNotes": [
+    {
+      "version": "0.32.3",
+      "notes": [
+        "The Claude sign-in survives a token file that is briefly in use and a shutdown in the middle of a renewal, instead of asking you to connect again.",
+        "The widget no longer offers updates for the installed Agent Quota Tracker: SwissTechKnife keeps the module up to date.",
+        "The daily quota history is kept when its file is temporarily unavailable, and a damaged file is set aside instead of discarded.",
+        "The module starts a single tracker even when several start requests arrive together, and always asks it to close when stopped.",
+        "The tracker reconnects to Codex sooner when the connection closes, without using the processor meanwhile.",
+        "Updated the bundled SQLite library."
+      ]
+    },
     {
       "version": "0.32.2",
       "notes": [
