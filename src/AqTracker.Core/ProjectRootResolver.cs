@@ -46,8 +46,7 @@ public sealed class ProjectRootResolver
             var line = File.ReadLines(marker).FirstOrDefault();
             if (line is null || !line.StartsWith("gitdir:", StringComparison.OrdinalIgnoreCase)) return null;
             var value = line.Substring("gitdir:".Length).Trim();
-            if (string.IsNullOrWhiteSpace(value)) return null;
-            return Path.GetFullPath(Path.IsPathRooted(value) ? value : Path.Combine(ancestor, value));
+            return ResolveLocal(value, ancestor);
         }
         catch { return null; }
     }
@@ -59,8 +58,24 @@ public sealed class ProjectRootResolver
         try
         {
             var value = File.ReadLines(commonFile).FirstOrDefault()?.Trim();
-            return string.IsNullOrWhiteSpace(value) ? null : Path.GetFullPath(Path.IsPathRooted(value) ? value : Path.Combine(gitDirectory, value));
+            return ResolveLocal(value, gitDirectory);
         }
         catch { return null; }
+    }
+
+    /// <summary>Full path named by a Git metadata file, or null when it names a network share or device: only local drives are followed.</summary>
+    private static string? ResolveLocal(string? value, string baseDirectory)
+    {
+        if (value is null || string.IsNullOrWhiteSpace(value)) return null;
+        var rooted = Path.IsPathRooted(value);
+        var path = Path.GetFullPath(rooted ? value : Path.Combine(baseDirectory, value));
+        // A relative value under a project that is itself on a share stays on that share.
+        return IsNetworkOrDevicePath(value) || IsNetworkOrDevicePath(path) && (rooted || !IsNetworkOrDevicePath(baseDirectory)) ? null : path;
+    }
+
+    private static bool IsNetworkOrDevicePath(string path)
+    {
+        var normalized = path.Replace('/', '\\');
+        return normalized.StartsWith(@"\\", StringComparison.Ordinal) || normalized.StartsWith(@"\??\", StringComparison.Ordinal);
     }
 }

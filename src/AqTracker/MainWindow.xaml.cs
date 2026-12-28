@@ -27,7 +27,8 @@ public partial class MainWindow : Window
     private readonly LocalUsageAnalyticsService _analytics = new(persistentCachePath: LocalUsageAnalyticsService.TryGetDefaultPersistentCachePath());
     private readonly StartupAnalyticsCoordinator _startupAnalytics = new();
     private readonly AgentActivityService _agentActivity = new();
-    private readonly UpdateController _updates = new();
+    /// <summary>Null when hosted: SwissTechKnife updates the hosted tracker.</summary>
+    private readonly UpdateController? _updates;
     private readonly DispatcherTimer _refreshTimer = new() { Interval = TimeSpan.FromSeconds(60) };
     private readonly DispatcherTimer _agentTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer _claudeTimer = new() { Interval = ClaudeUsageClient.PollInterval };
@@ -94,6 +95,7 @@ public partial class MainWindow : Window
     public MainWindow(bool demo = false, SettingsStore? settingsStore = null, bool startMinimized = false, WindowsStartupRegistration? windowsStartup = null, AppSettings? initialSettings = null, bool hosted = false, string? claudeTokensPath = null)
     {
         _hosted = hosted;
+        _updates = hosted ? null : new UpdateController();
         _claudeTokensPath = claudeTokensPath;
         _store = settingsStore ?? new();
         _windowsStartup = windowsStartup ?? new WindowsStartupRegistration(RuntimePaths.ExecutablePath);
@@ -394,7 +396,7 @@ public partial class MainWindow : Window
 
     private async Task CheckForUpdatesIfDueAsync()
     {
-        if (_demo || !UpdateCheckPolicy.IsDue(_settings.LastUpdateCheckUtc, DateTimeOffset.UtcNow)) return;
+        if (_updates is null || _demo || !UpdateCheckPolicy.IsDue(_settings.LastUpdateCheckUtc, DateTimeOffset.UtcNow)) return;
         await RunUpdateCheckAsync(manual: false);
     }
 
@@ -402,6 +404,7 @@ public partial class MainWindow : Window
 
     private async Task RunUpdateCheckAsync(bool manual)
     {
+        if (_updates is not { } updates) return;
         if (Interlocked.Exchange(ref _updateCheckRunning, 1) == 1)
         {
             if (manual) _viewModel.UpdateCheckFeedback = LocalizationManager.Text("UpdateCheckInProgress");
@@ -415,13 +418,13 @@ public partial class MainWindow : Window
                 // Persist the automatic attempt before touching the network. A disconnected app or
                 // unavailable GitHub endpoint must not turn the 60-second refresh timer into retries.
                 _settings = _settings with { LastUpdateCheckUtc = DateTimeOffset.UtcNow };
-                _store.Save(_settings);
+                SaveSettings();
                 _pendingUpdate = null;
             }
             UpdateAvailability availability;
             try
             {
-                availability = await _updates.CheckAsync(CurrentVersion, _shutdown.Token);
+                availability = await updates.CheckAsync(CurrentVersion, _shutdown.Token);
             }
             catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { return; }
             catch (Exception exception)
@@ -433,7 +436,7 @@ public partial class MainWindow : Window
             if (manual)
             {
                 _settings = _settings with { LastUpdateCheckUtc = DateTimeOffset.UtcNow };
-                _store.Save(_settings);
+                SaveSettings();
             }
             if (!availability.IsAvailable || availability.LatestVersion is null)
             {
@@ -453,7 +456,7 @@ public partial class MainWindow : Window
 
     private void MaybeShowPendingUpdateDialog()
     {
-        if (_pendingUpdate is not { IsAvailable: true, LatestVersion: { } version } availability) return;
+        if (_updates is null || _pendingUpdate is not { IsAvailable: true, LatestVersion: { } version } availability) return;
         if (_viewModel.IsUpdateDialogOpen) return;
         if (UpdateDeferralPolicy.ShouldSuppressAutomaticPrompt(_settings.DeferredUpdateVersion, _settings.UpdateDeferredAtUtc, version, _settings.LastUpdateCheckUtc)) return;
         ShowUpdateDialog(availability);
@@ -473,7 +476,7 @@ public partial class MainWindow : Window
 
     private async void StartUpdate(object sender, RoutedEventArgs e)
     {
-        if (_pendingUpdate is not { IsAvailable: true, DownloadUrl: { } url } || Interlocked.Exchange(ref _updateInstallRunning, 1) == 1) return;
+        if (_updates is not { } updates || _pendingUpdate is not { IsAvailable: true, DownloadUrl: { } url } pending || Interlocked.Exchange(ref _updateInstallRunning, 1) == 1) return;
         UpdateLaterButton.IsEnabled = false;
         UpdateNowButton.IsEnabled = false;
         _viewModel.IsUpdateDownloading = true;
@@ -487,9 +490,11 @@ public partial class MainWindow : Window
                 _viewModel.UpdateProgress = value;
                 _viewModel.UpdateStatusMessage = LocalizationManager.Format("UpdateDownloadingPercent", (int)Math.Round(value * 100));
             });
-            var installerPath = await _updates.DownloadAsync(url, progress, _updateInstallCancellation.Token);
-            _viewModel.UpdateStatusMessage = LocalizationManager.Text("UpdateInstalling");
-            _updates.StartSilentInstall(installerPath);
+            using (var installer = await updates.DownloadAsync(url, pending.Digest, progress, _updateInstallCancellation.Token))
+            {
+                _viewModel.UpdateStatusMessage = LocalizationManager.Text("UpdateInstalling");
+                updates.StartSilentInstall(installer);
+            }
             Close();
         }
         catch (OperationCanceledException) { }
@@ -515,7 +520,7 @@ public partial class MainWindow : Window
         if (_pendingUpdate is { LatestVersion: { } version })
         {
             _settings = _settings with { DeferredUpdateVersion = version, UpdateDeferredAtUtc = DateTimeOffset.UtcNow };
-            _store.Save(_settings);
+            SaveSettings();
         }
         _viewModel.IsUpdateDialogOpen = false;
     }
@@ -572,7 +577,17 @@ public partial class MainWindow : Window
         await RefreshAgentsAsync();
         UpdateWidgetVisibility();
         _ = RefreshAnalyticsAsync();
-        if (!_hosted) _ = CheckForUpdatesIfDueAsync();
+        _ = CheckForUpdatesIfDueAsync();
+        _ = DeleteOldInstallersAsync();
+    }
+
+    /// <summary>Waits until the installer that may have just relaunched the app has exited and released its file.</summary>
+    private async Task DeleteOldInstallersAsync()
+    {
+        if (_updates is not { } updates || _demo) return;
+        try { await Task.Delay(TimeSpan.FromMinutes(1), _shutdown.Token); }
+        catch (OperationCanceledException) { return; }
+        await Task.Run(updates.DeleteOldInstallers);
     }
 
     /// <summary>Tray-menu equivalents signalled by the SwissTechKnife module page.</summary>
@@ -700,7 +715,7 @@ public partial class MainWindow : Window
         _unreadAgentWorks.Sort((left, right) => right.CompletedAt.CompareTo(left.CompletedAt));
         if (_unreadAgentWorks.Count > 50) _unreadAgentWorks.RemoveRange(50, _unreadAgentWorks.Count - 50);
         _settings = _settings with { UnreadAgentWorks = _unreadAgentWorks.ToArray() };
-        _store.Save(_settings);
+        SaveSettings();
     }
 
     private void UpdateWidgetVisibility()
@@ -1364,7 +1379,14 @@ public partial class MainWindow : Window
     {
         CaptureCurrentModeSize();
         _settings = _settings with { Left = Left, Top = Top, IsExpanded = _viewModel.Expanded, IsTopmost = Topmost };
-        _store.Save(_settings);
+        SaveSettings();
+    }
+    /// <summary>A file briefly in use must not end the app: the settings stay in memory and the next save writes them.</summary>
+    private void SaveSettings()
+    {
+        try { _store.Save(_settings); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { SanitizedLogger.Write("Settings save failed: " + error.GetType().Name); }
     }
     private void OnClosing(object? sender, CancelEventArgs e)
     {
@@ -1374,15 +1396,16 @@ public partial class MainWindow : Window
         _visibilityTimer.Stop();
         _shutdown.Cancel();
         CancelClaudeLogin();
-        _claudeClient.Dispose();
         _updateInstallCancellation?.Cancel();
         _client?.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        _updates.Dispose();
+        _updates?.Dispose();
         DisposeQuotaTray();
         _tray?.Dispose();
         _trayMenu?.Dispose();
         _trayIcon?.Dispose();
         Save();
+        // Last: it may wait for a token request already sent (which has been finishing since the cancel above).
+        _claudeClient.Dispose();
     }
     [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr hIcon);
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();

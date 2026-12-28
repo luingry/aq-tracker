@@ -2,7 +2,8 @@ using System.Text.Json;
 
 namespace AqTracker.Core;
 
-public sealed record GithubReleaseAsset(string Name, string DownloadUrl);
+/// <param name="Digest">Content hash GitHub computed for the asset, as "sha256:&lt;hex&gt;"; null when the release has none.</param>
+public sealed record GithubReleaseAsset(string Name, string DownloadUrl, string? Digest = null);
 public sealed record GithubReleaseInfo(string TagName, bool Prerelease, bool Draft, IReadOnlyList<GithubReleaseAsset> Assets);
 
 public static class GithubReleaseParser
@@ -27,7 +28,8 @@ public static class GithubReleaseParser
                 if (asset.ValueKind != JsonValueKind.Object) continue;
                 var name = asset.TryGetProperty("name", out var nameElement) && nameElement.ValueKind == JsonValueKind.String ? nameElement.GetString() : null;
                 var url = asset.TryGetProperty("browser_download_url", out var urlElement) && urlElement.ValueKind == JsonValueKind.String ? urlElement.GetString() : null;
-                if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(url)) assets.Add(new(name!, url!));
+                var digest = asset.TryGetProperty("digest", out var digestElement) && digestElement.ValueKind == JsonValueKind.String ? digestElement.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(url)) assets.Add(new(name!, url!, digest));
             }
 
         return new GithubReleaseInfo(tagName!, prerelease, draft, assets);

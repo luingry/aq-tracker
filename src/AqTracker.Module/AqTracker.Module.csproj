@@ -22,4 +22,7 @@
     <Reference Include="SwissTechKnife.Sdk" HintPath="lib\SwissTechKnife.Sdk.dll" Private="false" />
     <None Include="module.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="AqTracker.Tests" />
+  </ItemGroup>
 </Project>

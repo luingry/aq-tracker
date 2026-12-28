@@ -1,5 +1,32 @@
 # Erros e solucoes conhecidas
 
+## Tokens novos do Claude perdidos quando a gravacao falhava (0.32.3)
+
+- **Sintoma:** com `claude-tokens.dat` em uso (ou o app fechado durante a renovacao), o Claude passava a pedir reconexao.
+- **Causa raiz:** o refresh token e trocado a cada renovacao, mas o app gravava antes de guardar o novo em memoria; se `Save` lancasse, so restava o antigo, ja invalido. O encerramento tambem cancelava o POST em voo.
+- **Solucao:** `AdoptTokensAsync` guarda em memoria primeiro, repete a gravacao e marca `_unsavedTokens`; cada consulta e o `Dispose` tentam de novo, antes de o mutex por usuario ser liberado. Com tokens nao gravados, `RequireReconnect` nao le o disco. O POST em voo tem `ShutdownGrace` (2,5 s) e o `Dispose` espera no maximo ~3 s, porque o supervisor encerra o processo em 4 s.
+- **Prevencao:** toda resposta que troca credenciais vai para a memoria antes de qualquer I/O; nao cancelar um POST de token com o token de encerramento.
+
+## Fim da saida do app-server virava laco ocupado (0.32.3)
+
+- **Sintoma:** se o app-server fechasse a saida sem encerrar o processo, uma CPU ficava ocupada e o app nao reconectava.
+- **Causa raiz:** `ReadLineAsync` devolve `null` no fim do stream e o laco fazia `continue`. Cada linha tambem criava um `Task.Delay` infinito, preso ate o cancelamento.
+- **Solucao:** `null` termina o laco (o `finally` encerra os pedidos pendentes) e ha um unico sinal de cancelamento por laco.
+- **Nota de teste:** no .NET Framework, fechar `GetStdHandle(STD_OUTPUT_HANDLE)` nao encerra o pipe, pois o processo mantem uma segunda copia do handle; o servidor falso de `ReliabilityTests` fecha todos os pipes menos a entrada.
+
+## Historico de cota sobrescrito depois de uma leitura que falhou (0.32.3)
+
+- **Sintoma:** o grafico diario perdia os dias anteriores.
+- **Causa raiz:** `QuotaSnapshotStore` tratava arquivo ausente, ilegivel e corrompido como historico vazio e gravava por cima.
+- **Solucao:** os tres casos sao distintos: ilegivel nao grava, corrompido e copiado para `.corrupt` antes de recomecar; a gravacao usa `AtomicFile`.
+
+## Supervisor do modulo podia abrir dois rastreadores (0.32.3)
+
+- **Sintoma:** dois inicios quase simultaneos abriam dois processos e o primeiro ficava sem controle.
+- **Causa raiz:** `Launch` verificava `_process` e so o preenchia depois de liberar o lock.
+- **Solucao:** um lancamento por vez (`_launching`); pedidos simultaneos se juntam a ele. `Stop` sempre sinaliza o evento de saida e os callbacks de timer, pool e processo passam por `Guard`, pois rodam dentro do host.
+- **Prevencao:** testes do supervisor usam um nome de mutex proprio; com o nome real, `Stop` fecharia o rastreador em uso na maquina.
+
 ## Cliques injetados lentos no sistema inteiro: janela layered animando (0.32.2)
 
 - **Sintoma (2026-11-23):** autoclickers (Clicket, AutoHotkey) presos em ~75 cliques/s com o AqTracker aberto; sem ele, 500. `SendInput` de um botao esquerdo down+up custava p50 ~11 ms (um frame) para qualquer processo; moves e button-up nao. AqTracker recem-aberto comecava em 0,5 ms e voltava a ~11 ms em segundos. Nenhum processo gastava CPU no atraso.

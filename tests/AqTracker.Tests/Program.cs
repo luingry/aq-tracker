@@ -9,6 +9,8 @@ using Microsoft.Data.Sqlite;
 using AqTracker.Core;
 using AqTracker;
 
+if (ReliabilityTests.RunAsHelperProcess(args)) return;
+
 if (args.Contains("--benchmark-analytics", StringComparer.OrdinalIgnoreCase))
 {
     var benchmarkRoot = Path.Combine(Path.GetTempPath(), "aq-tracker-benchmark-" + Guid.NewGuid());
@@ -2522,6 +2524,7 @@ var claudeUiThread = new Thread(() =>
                 Assert(!vm.Expanded && NearlyEqual(window.Width, cap), "returning to compact restores its capped size");
             }
         }
+        ReliabilityTests.HostedWindow(claudeUiRoot, new WindowsStartupRegistration(RuntimePaths.ExecutablePath, startupTestKey));
     }
     catch (Exception error) { claudeUiFailure = error; }
     finally { window?.Close(); application?.Shutdown(); }
@@ -2666,6 +2669,7 @@ WriteDatedRollout(Path.Combine(flatRoot, "flat-second.jsonl"), "flat-second", da
 Assert(flatService.Read(null, flatRoot).Count == 2 && flatService.LastReadWasFullScan, "roots without the dated layout keep the full walk on every read");
 Directory.Delete(flatRoot, true);
 Directory.Delete(datedActivityRoot, true);
+await ReliabilityTests.RunAsync();
 
 Console.WriteLine("All AqTracker core tests passed (including Claude engagement, sessions, OAuth, DPAPI, usage and WPF bindings).");
 

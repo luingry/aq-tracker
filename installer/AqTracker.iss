@@ -20,7 +20,6 @@ UsePreviousAppDir=no
 UsePreviousGroup=no
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\artifacts
 OutputBaseFilename=AqTracker-Setup-{#AppVersion}
 SetupIconFile=..\assets\brand\aq-tracker.ico
@@ -113,7 +112,8 @@ var
   ResultCode: Integer;
 begin
   Result := '';
-  if LegacyAppDir = '' then Exit;
+  // The legacy folder belongs to the user: an elevated setup leaves it alone.
+  if (LegacyAppDir = '') or IsAdmin or IsAdminInstallMode then Exit;
   // Graceful shutdown of a running legacy instance (it may be the one that started this update).
   Exec(AddBackslash(LegacyAppDir) + '{#LegacyExeName}', '--shutdown-existing', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   if CompareText(LegacyAppDir, RemoveBackslash(ExpandConstant('{app}'))) <> 0 then

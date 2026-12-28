@@ -86,12 +86,15 @@ public sealed class CodexAppServerClient : IAsyncDisposable
 
     private async Task ReadLoopAsync(CancellationToken cancellationToken)
     {
+        var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = cancellationToken.Register(() => cancelled.TrySetResult(true));
         try
         {
             while (_process is { HasExited: false } && !cancellationToken.IsCancellationRequested)
             {
-                var line = await ReadLineAsync(_process.StandardOutput, cancellationToken);
-                if (line is null || string.IsNullOrWhiteSpace(line)) continue;
+                var line = await ReadLineAsync(_process.StandardOutput, cancelled.Task, cancellationToken);
+                if (line is null) break; // End of stream: nothing else will ever arrive.
+                if (string.IsNullOrWhiteSpace(line)) continue;
                 using var document = JsonDocument.Parse(line);
                 var message = document.RootElement;
                 if (message.TryGetProperty("id", out var idNode) && idNode.TryGetInt64(out var id))
@@ -114,7 +117,9 @@ public sealed class CodexAppServerClient : IAsyncDisposable
 
     private async Task DrainErrorAsync(CancellationToken cancellationToken)
     {
-        try { while (_process is { HasExited: false } && !cancellationToken.IsCancellationRequested) _ = await ReadLineAsync(_process.StandardError, cancellationToken); }
+        var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = cancellationToken.Register(() => cancelled.TrySetResult(true));
+        try { while (_process is { HasExited: false } && !cancellationToken.IsCancellationRequested && await ReadLineAsync(_process.StandardError, cancelled.Task, cancellationToken) is not null) { } }
         catch (OperationCanceledException) { }
     }
 
@@ -160,10 +165,10 @@ public sealed class CodexAppServerClient : IAsyncDisposable
         }
     }
 
-    private static async Task<string?> ReadLineAsync(StreamReader reader, CancellationToken cancellationToken)
+    /// <param name="cancelled">Completes with <paramref name="cancellationToken"/>; one per loop, not one per line.</param>
+    private static async Task<string?> ReadLineAsync(StreamReader reader, Task cancelled, CancellationToken cancellationToken)
     {
         var read = reader.ReadLineAsync();
-        var cancelled = Task.Delay(Timeout.Infinite, cancellationToken);
         if (await Task.WhenAny(read, cancelled) != read) throw new OperationCanceledException(cancellationToken);
         return await read;
     }

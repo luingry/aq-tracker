@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.32.3] - 2026-12-28
+
+### Corrigido
+
+- Claude: os tokens renovados ficam em memória antes de serem gravados. Se `claude-tokens.dat` estiver em uso, a gravação é repetida na hora, a cada consulta e ao fechar, e o arquivo antigo não substitui os tokens mais novos. Antes, uma falha de gravação podia exigir um novo login.
+- Claude: fechar o app durante uma renovação espera a resposta por até cerca de 3 s e a grava.
+- Módulo do SwissTechKnife: o widget hospedado não verifica, oferece nem instala atualizações do aplicativo avulso, nem usa uma atualização adiada herdada das preferências.
+- Módulo do SwissTechKnife: pedidos de início simultâneos abrem um único rastreador, e parar o módulo sempre pede que ele feche.
+- Histórico diário da cota: um arquivo que não pôde ser lido não é mais substituído, e um arquivo corrompido é guardado como `.corrupt` antes de recomeçar.
+- Codex: o fim da saída do app-server encerra a conexão na hora e o app reconecta, sem ocupar o processador; a leitura não acumula mais uma espera por linha.
+- Uma falha ao salvar as preferências (arquivo em uso) não fecha mais o app; o próximo salvamento grava o que ficou pendente.
+
+### Alterado
+
+- Atualização do aplicativo avulso: o instalador baixado é conferido com o SHA-256 publicado na release antes de ser executado; sem um hash válido, a atualização falha com a mensagem habitual. Instaladores antigos são removidos da pasta temporária.
+- Instalador: somente por usuário, sem a opção "para todos os usuários". Executado com privilégios de administrador, não mexe na pasta do antigo Codex Tracker.
+- Projetos: metadados Git que apontam para compartilhamentos de rede ou dispositivos não são seguidos.
+- `Microsoft.Data.Sqlite` 10.0.16 (SQLite nativo do `SQLitePCLRaw` 2.1.14).
+
 ## [0.32.2] - 2026-11-23
 
 ### Corrigido
