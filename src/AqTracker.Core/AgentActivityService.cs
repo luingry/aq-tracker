@@ -254,7 +254,10 @@ public sealed class AgentActivityService
                         break;
                     case "task_complete":
                         var completedTurn = ReadString(payload, "turn_id");
-                        if (string.IsNullOrWhiteSpace(completedTurn) || completedTurn == state.ActiveTurnId)
+                        if (!string.IsNullOrWhiteSpace(completedTurn) && completedTurn != state.ActiveTurnId) break;
+                        // Rejected for lack of a valid sign-in: the turn ended, but no work was done to report as completed.
+                        if (IsUnauthorized(payload)) state = state with { ActiveTurnId = null };
+                        else
                             state = state with
                             {
                                 CompletedTurnId = completedTurn ?? state.ActiveTurnId ?? at.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture),
@@ -272,6 +275,10 @@ public sealed class AgentActivityService
         }
         return state;
     }
+
+    private static bool IsUnauthorized(JsonElement payload) =>
+        payload.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object &&
+        ReadString(error, "codex_error_info") == "unauthorized";
 
     private static string PresentStatus(string value)
     {

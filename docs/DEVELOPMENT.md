@@ -16,7 +16,7 @@ dotnet run --project .\tests\AqTracker.Tests\AqTracker.Tests.csproj
 
 **Claude activity.** Read from live interactive registrations in `%USERPROFILE%\.claude\sessions` and optional session-specific desktop metadata in `%APPDATA%\Claude\claude-code-sessions`. Dead registrations and malformed JSON are ignored. A process disappearing does not create an unread completion. Confirmed session focus after completion, reactivation, a row click or marking all read clears it. Clicking a row marks its completion read and brings an available Claude desktop window forward.
 
-**Compact display.** Foreground apps, active work and unread completions engage each profile. With both engaged, Codex is on the left and Claude on the right. With neither engaged and the widget focused, the last profile stays visible (Codex is the initial one).
+**Compact display.** Foreground apps, active work and unread completions engage each profile. With both engaged, Codex is on the left and Claude on the right. With neither engaged and the widget focused, the last profile stays visible (Codex is the initial one). Without a Codex quota to show (signed out, app-server unavailable), unread completions alone do not engage Codex on the gauges, and the fallback is Claude when it has data.
 
 ## Claude sign-in
 

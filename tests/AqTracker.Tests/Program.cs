@@ -1497,6 +1497,19 @@ File.WriteAllText(staleActivityPath, """
 """);
 File.SetLastWriteTimeUtc(staleActivityPath, activityNow.AddMinutes(-10).UtcDateTime);
 Assert(activityService.Read(null, activityRoot).All(x => x.ThreadId != "stale"), "abandoned task_started files age out instead of remaining falsely active");
+var unauthorizedPath = Path.Combine(activityRoot, "unauthorized.jsonl");
+File.WriteAllText(unauthorizedPath, """
+{"timestamp":"2026-08-14T13:29:00Z","type":"session_meta","payload":{"session_id":"unauthorized","id":"unauthorized","thread_source":"user"}}
+{"timestamp":"2026-08-14T13:29:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"unauthorized-turn"}}
+{"timestamp":"2026-08-14T13:29:02Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"unauthorized-turn","last_agent_message":null,"error":{"message":"Please log out and sign in again.","codex_error_info":"unauthorized"}}}
+""");
+var limitedPath = Path.Combine(activityRoot, "limited.jsonl");
+File.WriteAllText(limitedPath, File.ReadAllText(unauthorizedPath).Replace("\"unauthorized\"}}", "\"usage_limit_exceeded\"}}").Replace("unauthorized", "limited"));
+foreach (var path in new[] { unauthorizedPath, limitedPath }) File.SetLastWriteTimeUtc(path, activityNow.UtcDateTime.AddSeconds(5));
+var failedTurnSnapshot = activityService.ReadSnapshot(null, activityRoot);
+Assert(failedTurnSnapshot.ActiveAgents.All(agent => agent.ThreadId is not ("unauthorized" or "limited")), "a failed turn is no longer running");
+Assert(failedTurnSnapshot.CompletedAgentWorks.All(work => work.ThreadId != "unauthorized"), "a turn rejected for lack of sign-in is not completed work");
+Assert(failedTurnSnapshot.CompletedAgentWorks.Any(work => work.ThreadId == "limited"), "a turn stopped by the usage limit is still reported");
 Directory.Delete(activityRoot, true);
 
 Assert(SemanticVersion.TryParse("1.2.3", out var semverBase) && semverBase == new SemanticVersion(1, 2, 3, null), "semantic version parses a bare major.minor.patch");
@@ -1608,6 +1621,15 @@ foreach (var widgetActive in new[] { false, true })
     }
 }
 Assert(ProfileEngagementPolicy.Select(default, default, AgentProvider.Claude, "both", profileCodexWindows, profileClaudeWindows).All(item => item.Provider == AgentProvider.Claude), "widget-only display remembers Claude");
+// A signed-out Codex has no quota: unread work alone must not keep an empty "--" gauge on screen.
+var codexUnreadOnly = new ProfileActivity(false, false, false, true);
+foreach (var emptyCodex in new IReadOnlyList<QuotaWindow>[] { [], [new("codex:secondary", "7d", 0, null, 10080, HasUsage: false)] })
+{
+    Assert(ProfileEngagementPolicy.Select(codexUnreadOnly, new(false, false, true, false), AgentProvider.Codex, "both", emptyCodex, profileClaudeWindows).All(item => item.Provider == AgentProvider.Claude), "unread Codex work without quota does not add an empty gauge next to Claude");
+    Assert(ProfileEngagementPolicy.Select(codexUnreadOnly, default, AgentProvider.Codex, "both", emptyCodex, profileClaudeWindows).All(item => item.Provider == AgentProvider.Claude), "unread Codex work without quota falls back to the profile that has data");
+    Assert(ProfileEngagementPolicy.Select(new(false, false, true, false), new(false, false, true, false), AgentProvider.Codex, "7d", emptyCodex, profileClaudeWindows).Count == 2, "Codex in use keeps its unknown gauge visible");
+    Assert(ProfileEngagementPolicy.Select(codexUnreadOnly, default, AgentProvider.Codex, "both", emptyCodex, []).Single().Provider == AgentProvider.Codex, "with no data at all the last profile stays visible");
+}
 var claudeProfileViewModel = new MainViewModel(clock: () => claudeTestNow);
 claudeProfileViewModel.ApplyQuota(new(profileCodexWindows, null, null, null, claudeTestNow));
 claudeProfileViewModel.ApplyClaude(new(profileClaudeWindows, null, null, null, claudeTestNow), ClaudeConnectionState.Connected, false);

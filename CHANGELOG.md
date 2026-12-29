@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.4] - 2026-12-29
+
+### Corrigido
+
+- Codex: o indicador com `--` não fica mais na tela sem o Codex em uso. Uma conclusão não lida, sozinha, só mostra o gauge do Codex quando há cota para exibir; sem cota (login expirado, por exemplo), o widget mostra o Claude. Com o Codex em uso, o `--` continua aparecendo.
+- Codex: um turno recusado por login inválido (`unauthorized`) não entra mais na lista de agentes como **Concluído**.
+
 ## [0.32.3] - 2026-12-28
 
 ### Corrigido

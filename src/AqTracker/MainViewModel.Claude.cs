@@ -173,7 +173,8 @@ public sealed partial class MainViewModel
     private string ClaudeReset(string window) => ResetCountdown.Format(ProfileEngagementPolicy.Find(AgentProvider.Claude, ClaudeWindows, window), _clock(), LocalizationManager.CurrentLanguageCode);
     private void RefreshProfilePresentation()
     {
-        _profileGauges = ProfileEngagementPolicy.Select(_codexActivity, _claudeActivity, _lastProfile, _compactQuotaDisplay, CodexWindows, ClaudeWindows);
+        _profileGauges = ProfileEngagementPolicy.Select(_codexActivity, _claudeActivity, _lastProfile, _compactQuotaDisplay, CodexWindows,
+            _claudeEnabled ? ClaudeWindows : []);
         _expiredQuotaCount = CountExpiredQuotas();
         _claudeFiveHourForecast = ClaudeForecast("5h");
         _claudeWeeklyForecast = ClaudeForecast("7d");

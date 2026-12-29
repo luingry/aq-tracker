@@ -1,6 +1,6 @@
 {
   "id": "aq-tracker",
-  "version": "0.32.3",
+  "version": "0.32.4",
   "entryAssembly": "AqTracker.Module.dll",
   "entryType": "AqTracker.Module.AqTrackerModule",
   "sdkVersion": 1,
@@ -8,6 +8,13 @@
   "loadMode": "memory",
   "window": true,
   "releaseNotes": [
+    {
+      "version": "0.32.4",
+      "notes": [
+        "The Codex gauge no longer stays on screen showing \"--\" while Codex is not in use: unread work alone shows it only when there is a quota to display.",
+        "A Codex turn rejected because the sign-in expired is no longer listed as completed work."
+      ]
+    },
     {
       "version": "0.32.3",
       "notes": [

@@ -4,7 +4,9 @@ public enum AgentProvider { Codex, Claude }
 
 public readonly record struct ProfileActivity(bool IsForeground, bool IsMinimized, bool HasActiveWork, bool HasUnreadWork)
 {
-    public bool IsEngaged => IsForeground && !IsMinimized || HasActiveWork || HasUnreadWork;
+    /// <summary>The provider is being used right now, as opposed to only having finished work to read.</summary>
+    public bool IsInUse => IsForeground && !IsMinimized || HasActiveWork;
+    public bool IsEngaged => IsInUse || HasUnreadWork;
 }
 
 public sealed record ProfileGauge(AgentProvider Provider, string Window, QuotaWindow? Quota);
@@ -15,10 +17,15 @@ public static class ProfileEngagementPolicy
     public static IReadOnlyList<ProfileGauge> Select(ProfileActivity codex, ProfileActivity claude,
         AgentProvider lastProfile, string display, IEnumerable<QuotaWindow> codexWindows, IEnumerable<QuotaWindow> claudeWindows)
     {
-        if (codex.IsEngaged && claude.IsEngaged)
+        // Unread work alone does not justify an empty "--" Codex gauge (signed out, app-server unavailable):
+        // it would stay on screen, with nothing to show, until the completion is read.
+        var codexHasQuota = codexWindows.Any(window => window.HasUsage);
+        var codexEngaged = codex.IsInUse || codex.HasUnreadWork && codexHasQuota;
+        if (codexEngaged && claude.IsEngaged)
             return ForProvider(AgentProvider.Codex, display, codexWindows)
                 .Concat(ForProvider(AgentProvider.Claude, display, claudeWindows)).ToArray();
-        var provider = claude.IsEngaged ? AgentProvider.Claude : codex.IsEngaged ? AgentProvider.Codex : lastProfile;
+        var fallback = lastProfile == AgentProvider.Codex && !codexHasQuota && claudeWindows.Any(window => window.HasUsage) ? AgentProvider.Claude : lastProfile;
+        var provider = claude.IsEngaged ? AgentProvider.Claude : codexEngaged ? AgentProvider.Codex : fallback;
         var windows = provider == AgentProvider.Claude ? claudeWindows : codexWindows;
         return ForProvider(provider, display, windows);
     }

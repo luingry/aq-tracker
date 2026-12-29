@@ -581,3 +581,10 @@
 - **Causa:** ao iniciar, o Codex desktop anexa `event_msg.thread_settings_applied` ao rollout do último chat aberto (arquivo antigo, ex. `sessions/2026/09/17/...`). O mtime recente o recolocava no scan do `AgentActivityService`; seu `task_complete` antigo não estava em `_observedCompletionIds` (o baseline do startup só cobre os rollouts quentes) e virava não lido, deixando o perfil Codex `IsEngaged` indefinidamente.
 - **Solução (0.30.1):** `CompletionNoveltyPolicy.IsNew` só aceita como não lida a conclusão Codex com `CompletedAt` a partir do início do rastreamento (menos 1 min de tolerância); as antigas ainda entram em `_observedCompletionIds`.
 - **Prevenção:** "arquivo modificado" não significa "turno novo"; novidade de conclusão deve se basear no timestamp do evento. A entrada já persistida em `settings.json` precisa ser marcada como lida uma vez.
+
+## Gauge do Codex aparecia com `--` sem o Codex em execução
+
+- **Sintoma:** com o Codex fechado, o widget mostrava o gauge do Codex com `--` ao lado do Claude, por horas.
+- **Causa:** um `codex exec` disparado por outra ferramenta falhou em 1 s com `task_complete.error.codex_error_info = "unauthorized"` (refresh token já usado). O parser ignorava `error` e registrava o turno como **Concluído** não lido, o que mantém o perfil Codex engajado até a leitura. Com o login expirado não havia cota, daí o `--`.
+- **Solução (0.32.4):** `AgentActivityService` encerra o turno `unauthorized` sem registrá-lo como conclusão; `ProfileEngagementPolicy.Select` só deixa conclusões não lidas exibirem o gauge do Codex quando há cota, e o fallback passa ao Claude quando só ele tem dados.
+- **Prevenção:** `task_complete` indica fim do turno, não sucesso; verificar `error`. O `--` com o Codex em uso continua válido e indica cota indisponível: conferir o login com `codex login`.
